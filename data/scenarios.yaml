@@ -1,0 +1,30 @@
+# Сценарии приёмки. Каждый сценарий это разговор одного пациента,
+# source это ожидаемый источник ответа на реплику.
+
+- name: справки
+  turns:
+    - {audio: hours.wav, source: template}
+    - {audio: address.wav, source: template}
+    - {audio: price.wav, source: template}
+    - {audio: canals.wav, source: generated}
+    - {audio: swelling.wav, source: generated}
+
+- name: запись-сразу
+  turns:
+    - {audio: book.wav, source: action}
+    - {audio: yes.wav, source: action}
+
+- name: запись-с-уточнениями
+  turns:
+    - {audio: book_short.wav, source: clarify}
+    - {audio: doctor.wav, source: clarify}
+    - {audio: date.wav, source: action}
+    - {audio: yes.wav, source: action}
+    - {audio: cancel.wav, source: action}
+    - {audio: yes_cancel.wav, source: action}
+
+- name: запись-по-жалобе
+  turns:
+    - {audio: book_short.wav, source: clarify}
+    - {audio: toothache.wav, source: action}
+    - {audio: yes.wav, source: action}

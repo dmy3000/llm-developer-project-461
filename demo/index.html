@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Голосовой ассистент стоматологии «Улыбка»</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #fff; --ink: #1d2730; --muted: #6b7782;
+    --accent: #0f7b6c; --accent-soft: #e3f3f0; --bg-msg: #fff6e0; --bg-msg-ink: #7a5600;
+    --user: #2b5fd9; --rec: #d33a2c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 18px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--ink); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 16px; padding: 16px 28px; background: var(--card);
+           border-bottom: 1px solid #dde3e8; }
+  header h1 { font-size: 22px; margin: 0; flex: 1; }
+  header .sub { color: var(--muted); font-size: 15px; font-weight: 400; margin-left: 8px; }
+  header button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 8px;
+                  border: 1px solid #c9d1d8; background: #fff; color: var(--muted); cursor: pointer; }
+  main { flex: 1; overflow-y: auto; padding: 24px 0; }
+  #chat { max-width: 860px; margin: 0 auto; padding: 0 28px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 75%; padding: 12px 16px; border-radius: 16px; background: var(--card);
+         box-shadow: 0 1px 2px rgba(0,0,0,.06); animation: pop .2s ease-out; }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .msg .meta { font-size: 13px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 8px; align-items: center; }
+  .user { align-self: flex-end; background: var(--user); color: #fff; border-bottom-right-radius: 4px; }
+  .user .meta { color: rgba(255,255,255,.75); }
+  .reply { align-self: flex-start; border-bottom-left-radius: 4px; }
+  .background { align-self: flex-start; background: var(--bg-msg); border-bottom-left-radius: 4px; }
+  .background .meta { color: var(--bg-msg-ink); }
+  .badge { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
+  .badge.llm { background: #ece7fb; color: #5a3fb8; }
+  .badge.action { background: #fff0d6; color: #8a5a00; }
+  .playing { outline: 3px solid rgba(15,123,108,.35); }
+  .pending { opacity: .7; font-style: italic; }
+  .hint { text-align: center; color: var(--muted); margin-top: 18vh; }
+  footer { padding: 18px 28px 26px; display: flex; flex-direction: column; align-items: center; gap: 10px;
+           background: linear-gradient(transparent, var(--bg) 30%); }
+  #mic { width: 84px; height: 84px; border-radius: 50%; border: none; cursor: pointer; background: var(--accent);
+         color: #fff; box-shadow: 0 4px 14px rgba(15,123,108,.35); display: grid; place-items: center;
+         transition: transform .1s, background .2s; }
+  #mic:active { transform: scale(.96); }
+  #mic.rec { background: var(--rec); box-shadow: 0 0 0 calc(var(--level, 0) * 28px + 6px) rgba(211,58,44,.18); }
+  #mic:disabled { background: #9aa5ae; box-shadow: none; cursor: default; }
+  #mic svg { width: 38px; height: 38px; }
+  #status { color: var(--muted); font-size: 15px; min-height: 22px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Стоматология «Улыбка»<span class="sub">голосовой ассистент</span></h1>
+  <button id="reset" title="Очистить расписание мока и начать новый разговор">Сбросить</button>
+</header>
+<main><div id="chat"><p class="hint" id="hint">Нажмите на микрофон или пробел и задайте вопрос. Второе нажатие отправляет запись.</p></div></main>
+<footer>
+  <button id="mic" aria-label="Микрофон">
+    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 15a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v7a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"/></svg>
+  </button>
+  <div id="status">Готов слушать</div>
+</footer>
+<script>
+const chat = document.getElementById("chat");
+const mic = document.getElementById("mic");
+const statusLine = document.getElementById("status");
+const SOURCE = { template: ["заготовка", ""], generated: ["LLM", "llm"], action: ["запись", "action"], clarify: ["уточнение", "action"] };
+
+let sessionId = newSession();
+let seen = 0;
+const rendered = new Set();
+let recorder = null, stream = null, meterStop = null;
+let busy = false;
+// Журнал автопрогона: когда начинал звучать каждый файл, по нему собирается звук ролика.
+const demoLog = [];
+let backgroundCount = 0;
+
+function newSession() { return "demo-" + Date.now().toString(36); }
+function setStatus(text) { statusLine.textContent = text; }
+function clock(at) { return new Date(at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+
+function bubble(kind, meta, text) {
+  document.getElementById("hint")?.remove();
+  const node = document.createElement("div");
+  node.className = "msg " + kind;
+  const head = document.createElement("div");
+  head.className = "meta";
+  head.append(...meta);
+  const body = document.createElement("div");
+  body.textContent = text;
+  node.append(head, body);
+  chat.append(node);
+  const main = document.querySelector("main");
+  requestAnimationFrame(() => main.scrollTo({ top: main.scrollHeight, behavior: "smooth" }));
+  return node;
+}
+function span(text, cls) { const s = document.createElement("span"); s.textContent = text; if (cls) s.className = cls; return s; }
+
+// Очередь воспроизведения: ответы и фоновые сообщения звучат по одному, без наложения.
+const queue = [];
+let player = null;
+function enqueue(url, node) { queue.push({ url, node }); if (!player) playNext(); }
+function playNext() {
+  const item = queue.shift();
+  if (!item) { player = null; if (!busy && !recorder) setStatus("Готов слушать"); return; }
+  setStatus("Ассистент говорит…");
+  player = new Audio("/api" + item.url);
+  item.node.classList.add("playing");
+  player.onended = player.onerror = () => { item.node.classList.remove("playing"); playNext(); };
+  player.play().then(() => demoLog.push({ at: Date.now(), url: "/api" + item.url }))
+    .catch(() => { item.node.classList.remove("playing"); playNext(); });
+}
+
+async function showReply(message) {
+  if (rendered.has(message.turn_id)) return;
+  rendered.add(message.turn_id);
+  const pending = chat.querySelector(".user.pending");
+  const journal = await fetch(`/api/turns/${message.turn_id}`).then(r => r.json());
+  const userMeta = [span("Пациент"), span(clock(message.at))];
+  if (pending) { pending.classList.remove("pending"); pending.lastChild.textContent = journal.transcript; }
+  else bubble("user", userMeta, journal.transcript);
+  const [label, cls] = SOURCE[journal.source] || [journal.source, ""];
+  const total = journal.latency_ms?.total;
+  const meta = [span("Ассистент"), span(label, "badge " + cls)];
+  if (total != null) meta.push(span(`${(total / 1000).toFixed(1)} с`));
+  enqueue(message.audio_url, bubble("reply", meta, message.text));
+}
+
+async function poll() {
+  try {
+    const messages = await fetch(`/api/sessions/${sessionId}/messages`).then(r => r.ok ? r.json() : []);
+    for (; seen < messages.length; seen++) {
+      const message = messages[seen];
+      if (message.kind === "reply") await showReply(message);
+      else {
+        backgroundCount++;
+        enqueue(message.audio_url, bubble("background", [span("Ассистент, в фоне"), span(clock(message.at))], message.text));
+      }
+    }
+  } catch (error) { console.warn(error); }
+  setTimeout(poll, 400);
+}
+
+// Браузер пишет webm/opus, ассистент ждёт WAV 16 кГц моно: декодируем, передискретизируем и кодируем PCM.
+async function toWav(blob) {
+  const context = new AudioContext();
+  const decoded = await context.decodeAudioData(await blob.arrayBuffer()).finally(() => context.close());
+  const rate = 16000;
+  const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
+  const source = offline.createBufferSource();
+  source.buffer = decoded;
+  source.connect(offline.destination);
+  source.start();
+  const samples = (await offline.startRendering()).getChannelData(0);
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const text = (offset, value) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); text(8, "WAVE");
+  text(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((s, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 0x7fff, true));
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function meter(stream) {
+  const context = new AudioContext();
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 512;
+  context.createMediaStreamSource(stream).connect(analyser);
+  const data = new Uint8Array(analyser.fftSize);
+  let frame;
+  const tick = () => {
+    analyser.getByteTimeDomainData(data);
+    const peak = data.reduce((max, v) => Math.max(max, Math.abs(v - 128)), 0) / 128;
+    mic.style.setProperty("--level", Math.min(1, peak * 2).toFixed(2));
+    frame = requestAnimationFrame(tick);
+  };
+  tick();
+  return () => { cancelAnimationFrame(frame); context.close(); mic.style.removeProperty("--level"); };
+}
+
+async function startRecording() {
+  queue.length = 0;
+  if (player) { player.pause(); player.onended(); }
+  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recorder = new MediaRecorder(stream);
+  const chunks = [];
+  recorder.ondataavailable = event => chunks.push(event.data);
+  recorder.onstop = () => send(new Blob(chunks, { type: recorder.mimeType }));
+  recorder.start();
+  meterStop = meter(stream);
+  mic.classList.add("rec");
+  setStatus("Слушаю… нажмите ещё раз, чтобы отправить");
+}
+
+function stopRecording() {
+  meterStop?.();
+  recorder.stop();
+  stream.getTracks().forEach(track => track.stop());
+  mic.classList.remove("rec");
+}
+
+async function send(blob) {
+  recorder = null;
+  busy = true;
+  mic.disabled = true;
+  setStatus("Распознаю и отвечаю…");
+  bubble("user pending", [span("Пациент")], "…");
+  try {
+    const form = new FormData();
+    form.append("session_id", sessionId);
+    form.append("audio", await toWav(blob), "turn.wav");
+    const response = await fetch("/api/turns", { method: "POST", body: form });
+    if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+    const turn = await response.json();
+    await showReply({ ...turn, at: Date.now() / 1000 });
+    return turn;
+  } catch (error) {
+    chat.querySelector(".user.pending")?.remove();
+    setStatus("Ошибка: " + error.message);
+    console.error(error);
+  } finally {
+    busy = false;
+    mic.disabled = false;
+    if (!player && !statusLine.textContent.startsWith("Ошибка")) setStatus("Готов слушать");
+  }
+}
+
+function toggle() {
+  if (mic.disabled) return;
+  if (recorder) stopRecording(); else startRecording().catch(error => setStatus("Микрофон недоступен: " + error.message));
+}
+
+mic.addEventListener("click", toggle);
+document.addEventListener("keydown", event => {
+  if (event.code === "Space" && !event.repeat && event.target.tagName !== "BUTTON") { event.preventDefault(); toggle(); }
+});
+async function resetConversation() {
+  await fetch("/stand/reset", { method: "POST" });
+  sessionId = newSession();
+  seen = 0;
+  rendered.clear();
+  queue.length = 0;
+  player?.pause();
+  player = null;
+  chat.innerHTML = '<p class="hint" id="hint">Расписание очищено, разговор начат заново.</p>';
+  setStatus("Готов слушать");
+}
+document.getElementById("reset").addEventListener("click", resetConversation);
+
+// Автопрогон ?auto=1: реплики пациентки из /demo/plan.json звучат вслух и уходят ассистенту
+// тем же файлом. Следующая реплика ждёт, пока доиграют ответ и фоновые сообщения хода.
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const idle = () => !player && !queue.length;
+
+async function autoRun() {
+  const plan = await fetch("/demo/plan.json").then(r => r.json());
+  window.demoTurns = [];
+  await sleep(1500);
+  for (const line of plan.lines) {
+    if (line.reset) { await resetConversation(); await sleep(1000); }
+    const blob = await fetch(line.voice_url).then(r => r.blob());
+    mic.classList.add("rec");
+    setStatus("Пациентка говорит…");
+    const voice = new Audio(URL.createObjectURL(blob));
+    await voice.play();
+    demoLog.push({ at: Date.now(), url: line.voice_url });
+    await new Promise(resolve => { voice.onended = resolve; });
+    mic.classList.remove("rec");
+    const before = backgroundCount;
+    const turn = await send(blob);
+    window.demoTurns.push({ text: line.text, turn_id: turn?.turn_id, background: false });
+    if (turn?.source === "action") {
+      const deadline = Date.now() + 30000;
+      while (backgroundCount === before && Date.now() < deadline) await sleep(200);
+      window.demoTurns.at(-1).background = backgroundCount > before;
+    }
+    while (!idle()) await sleep(200);
+    await sleep(1200);
+  }
+  await sleep(1500);
+  window.demoLog = demoLog;
+  window.demoDone = true;
+}
+
+poll();
+if (new URLSearchParams(location.search).has("auto")) autoRun();
+</script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+[project]
+name = "dental-voice-assistant"
+version = "0.1.0"
+description = "Голосовой ассистент стоматологической клиники"
+requires-python = "==3.14.*"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "python-multipart>=0.0.20",
+    "httpx>=0.28",
+    "openai>=1.60",
+    "numpy>=2.0",
+    "piper-tts>=1.9",
+    "num2words>=0.5.14",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+# Распознавание ставится отдельно: torch весит почти гигабайт, и автопроверке он не нужен.
+asr = [
+    "gigaam",
+    "torch>=2.6",
+    "torchaudio>=2.6",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+# GigaAM 1.0.0 держит onnxruntime 1.23 и onnx 1.19, у них нет колёс для Python 3.14.
+override-dependencies = ["onnxruntime>=1.24", "onnx>=1.20"]
+
+[tool.uv.sources]
+gigaam = { git = "https://github.com/salute-developers/GigaAM" }
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

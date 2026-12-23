@@ -1,0 +1,8 @@
+.venv
+__pycache__
+.env
+models/
+runtime/
+.ruff_cache
+.pytest_cache
+tmp/

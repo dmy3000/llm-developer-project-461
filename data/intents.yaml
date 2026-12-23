@@ -1,0 +1,35 @@
+# Размеченный набор для подбора порога близости.
+# expected это id заготовки из catalog.yaml или null, если запрос должен уйти в генерацию.
+
+- text: Почём у вас чистка зубов?
+  expected: price_cleaning
+- text: Сколько будет стоить почистить зубы?
+  expected: price_cleaning
+- text: Консультация у вас платная?
+  expected: price_consultation
+- text: Во сколько вы открываетесь в субботу?
+  expected: hours
+- text: До скольки работает клиника?
+  expected: hours
+- text: Подскажите адрес клиники
+  expected: address
+- text: Как вас найти?
+  expected: address
+- text: Что сделать перед тем, как удалять зуб?
+  expected: prep_extraction
+- text: Мне вырвали зуб, когда можно поесть?
+  expected: after_extraction
+- text: Сколько стоит имплант?
+  expected: null
+- text: Можно ли пить кофе после пломбы?
+  expected: null
+- text: У меня опухла щека после лечения, что делать?
+  expected: null
+- text: Подойдут ли мне брекеты в сорок лет?
+  expected: null
+- text: Больно ли лечить каналы?
+  expected: null
+- text: Принимаете ли вы детей?
+  expected: null
+- text: Есть ли у вас парковка?
+  expected: null

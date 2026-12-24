@@ -8,16 +8,16 @@ from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 
-from voice import asr, clinic, tts
-from voice.assistant import Assistant, InvalidAudio, Journal, Turn, TurnError
+from voice import asr, clinic
+from voice.assistant import Assistant, InvalidAudio, Journal, Templates, Turn, TurnError
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     facts = await clinic.get_facts()
     recognizer = await asyncio.to_thread(asr.make_recognizer)
-    await asyncio.to_thread(tts.prepare_voice)
-    app.state.assistant = Assistant(recognizer, facts)
+    templates = await asyncio.to_thread(Templates)
+    app.state.assistant = Assistant(recognizer, facts, templates)
     yield
 
 

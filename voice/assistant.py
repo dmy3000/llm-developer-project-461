@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from voice import llm, tts
 from voice.asr.base import Recognizer
+from voice.catalog import Catalog
 
 
 class InvalidAudio(ValueError):
@@ -27,6 +28,7 @@ class Session:
 class Journal:
     transcript: str
     source: str = ""
+    score: float | None = None
     text: str = ""
     tts_text: str = ""
     llm_calls: int = 0
@@ -45,16 +47,45 @@ def elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000
 
 
+class Templates:
+    """Каталог и его озвучка на время работы ассистента."""
+
+    def __init__(self) -> None:
+        self.catalog = Catalog()
+        self.audio: dict[str, tuple[str, bytes]] = {}
+        for item in self.catalog.items.values():
+            try:
+                self.audio[item.id] = tts.render(item.answer)
+            except Exception as error:
+                raise RuntimeError(f"Не удалось озвучить заготовку {item.id}") from error
+
+
 class Assistant:
-    def __init__(self, recognizer: Recognizer, facts: dict[str, str]) -> None:
+    def __init__(
+        self, recognizer: Recognizer, facts: dict[str, str], templates: Templates
+    ) -> None:
         self.recognizer = recognizer
         self.facts = facts
+        self.templates = templates
         self.sessions: dict[str, Session] = {}
         self.turns: dict[str, Turn] = {}
         self._asr_lock = asyncio.Lock()
 
     async def _reply(self, journal: Journal) -> bytes:
-        # Генерация остаётся последней веткой выбора ответа.
+        start = time.perf_counter()
+        try:
+            match = await asyncio.to_thread(self.templates.catalog.match, journal.transcript)
+        except Exception as error:
+            raise TurnError("Не удалось выполнить поиск по каталогу") from error
+        journal.latency_ms["route"] = elapsed_ms(start)
+        journal.score = match.score
+        if match.item is not None:
+            journal.source = "template"
+            journal.text = match.item.answer
+            journal.tts_text, audio = self.templates.audio[match.item.id]
+            journal.latency_ms.update(llm=0.0, tts=0.0)
+            return audio
+
         journal.source = "generated"
         start = time.perf_counter()
         journal.llm_calls += 1

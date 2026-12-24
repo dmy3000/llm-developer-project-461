@@ -18,8 +18,14 @@ def _voice():
     return PiperVoice.load(config.PIPER_VOICE)
 
 
-def synthesize(text: str) -> bytes:
-    """Возвращает самостоятельную запись WAV с произнесённым ответом."""
+def prepare_voice() -> None:
+    """Загружает голос без пробного синтеза."""
+    with _lock:
+        _voice()
+
+
+def render(text: str) -> tuple[str, bytes]:
+    """Возвращает строку, переданную Piper, вместе с её записью."""
     spoken = normalize(text)
     if not spoken:
         raise ValueError("Нет текста для озвучивания")
@@ -32,4 +38,9 @@ def synthesize(text: str) -> bytes:
             voice.synthesize_wav(spoken, wav)
             if not wav.getnframes():
                 raise ValueError("Piper не вернул звуковые кадры")
-    return buffer.getvalue()
+    return spoken, buffer.getvalue()
+
+
+def synthesize(text: str) -> bytes:
+    """Возвращает самостоятельную запись WAV с произнесённым ответом."""
+    return render(text)[1]

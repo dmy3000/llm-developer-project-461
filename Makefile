@@ -2,6 +2,8 @@
 
 # Настройки берутся из .env, если он есть. В автопроверке его нет, там переменные задаёт compose.
 RUN = uv run $(if $(wildcard .env),--env-file .env,)
+STAND_PORT ?= 8100
+API_PORT ?= 8000
 
 # Модели для локального запуска: голос Piper скачивается в models/,
 # LLM и эмбеддинги ставятся в Ollama.
@@ -23,10 +25,10 @@ models:
 	ollama pull qwen3-embedding:0.6b
 
 stand:
-	$(RUN) uvicorn stand.server:app --host 127.0.0.1 --port 8100 --log-level warning
+	$(RUN) uvicorn stand.server:app --host 127.0.0.1 --port $(STAND_PORT) --log-level warning
 
 api:
-	$(RUN) uvicorn voice.app:app --host 127.0.0.1 --port 8000 --log-level warning
+	$(RUN) uvicorn voice.app:app --host 127.0.0.1 --port $(API_PORT) --log-level warning
 
 # Страница с микрофоном на :8300 для разговора с ассистентом голосом, нужны stand и api.
 demo:
@@ -42,7 +44,7 @@ scenarios:
 	$(RUN) python -m scripts.run_scenarios
 
 smoke:
-	$(RUN) python tests/smoke.py
+	$(RUN) python tests/smoke.py $(SMOKE_GROUPS)
 
 test:
 	uv run pytest

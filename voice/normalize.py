@@ -81,6 +81,14 @@ def _time(match: re.Match) -> str:
     return f"{hours} {noun}"
 
 
+def _hours(match: re.Match) -> str:
+    # Мок клиники передаёт часы работы без минут.
+    prefix, start, end = match.groups()
+    first = num2words(int(start), lang="ru", case="genitive")
+    last = num2words(int(end), lang="ru", case="genitive")
+    return f"{prefix} {first} до {last}"
+
+
 def _fraction(match: re.Match) -> str:
     top, bottom = map(int, match.groups())
     if not bottom:
@@ -146,14 +154,20 @@ def _visible_text(text: str) -> str:
     return " ".join(parts)
 
 
-def normalize(text: str) -> str:
-    """Сначала разбираем составные выражения, затем оставшиеся числа."""
+def display_text(text: str) -> str:
+    """Видимая часть ответа, с исходными числами и без разметки."""
     text = _visible_text(text)
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"</?[a-z][^>]*>", "", text, flags=re.I)
     text = re.sub(r"(?m)^[ \t]*(?:#{1,6}|[-+*>])\s+", "", text)
     text = re.sub(r"[*_\x60~]+", "", text)
-    text = _DATE.sub(_date, text)
+    return " ".join(text.split())
+
+
+def normalize(text: str) -> str:
+    """Сначала разбираем составные выражения, затем оставшиеся числа."""
+    text = _DATE.sub(_date, display_text(text))
+    text = re.sub(r"\b([сС]) (\d{1,2}) до (\d{1,2})\b(?!:|[.,]\d)", _hours, text)
     text = _TIME.sub(_time, text)
     text = re.sub(r"\b(\d+)/(\d+)\b", _fraction, text)
     text = _NUMBER.sub(_number, text)

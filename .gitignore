@@ -6,3 +6,5 @@ runtime/
 .ruff_cache
 .pytest_cache
 tmp/
+# Личные записи голоса и их эталоны остаются на компьютере.
+/data/asr/my/

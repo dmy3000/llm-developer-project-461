@@ -15,10 +15,15 @@ from voice.assistant import Assistant, InvalidAudio, Journal, Templates, Turn, T
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     facts = await clinic.get_facts()
+    doctors = await clinic.get_doctors()
     recognizer = await asyncio.to_thread(asr.make_recognizer)
     templates = await asyncio.to_thread(Templates)
-    app.state.assistant = Assistant(recognizer, facts, templates)
-    yield
+    assistant = Assistant(recognizer, facts, templates, doctors)
+    app.state.assistant = assistant
+    try:
+        yield
+    finally:
+        await assistant.close()
 
 
 app = FastAPI(title="Голосовой ассистент стоматологии", lifespan=lifespan)
@@ -79,4 +84,7 @@ async def messages(request: Request, session_id: str) -> list[dict]:
 
 @app.get("/audio/{name}.wav")
 async def audio_response(request: Request, name: str) -> Response:
-    return Response(find_turn(request, name).audio, media_type="audio/wav")
+    audio = request.app.state.assistant.background_audio.get(name)
+    if audio is None:
+        audio = find_turn(request, name).audio
+    return Response(audio, media_type="audio/wav")

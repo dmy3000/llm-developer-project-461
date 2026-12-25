@@ -5,24 +5,12 @@ from datetime import date
 
 from num2words import num2words
 
-_MONTHS = (
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
+from voice.dates import MONTHS
+
 _YEAR_SUFFIX = r"(?:\s+г(?:ода\b|(?=\.)))?"
 _DATE = re.compile(
     r"(?<![\d.])(?:"
-    r"(?P<day>\d{1,2})\s+(?P<month>" + "|".join(_MONTHS) + r")\b"
+    r"(?P<day>\d{1,2})\s+(?P<month>" + "|".join(MONTHS) + r")\b"
     r"(?:\s+(?P<year>\d{4})\b" + _YEAR_SUFFIX + r")?"
     r"|(?P<dd>\d{2})\.(?P<mm>0[1-9]|1[0-2])"
     r"(?:\.(?P<yyyy>\d{4})" + _YEAR_SUFFIX + r"|(?!\s*(?:%|₽|руб)))"
@@ -52,10 +40,10 @@ def _after(match: re.Match, prepositions: str) -> bool:
 
 def _date(match: re.Match) -> str:
     day = int(match["day"] or match["dd"])
-    month = match["month"].lower() if match["month"] else _MONTHS[int(match["mm"]) - 1]
+    month = match["month"].lower() if match["month"] else MONTHS[int(match["mm"]) - 1]
     year = match["year"] or match["yyyy"]
     # Без года допускаем 29 февраля.
-    date(int(year or 2000), _MONTHS.index(month) + 1, day)
+    date(int(year or 2000), MONTHS.index(month) + 1, day)
     case = "nominative" if _after(match, "на|по") else "genitive"
     words = num2words(day, lang="ru", to="ordinal", gender="n", case=case)
     result = f"{words} {month}"

@@ -15,7 +15,7 @@ def test_clinic(monkeypatch, data):
     monkeypatch.setattr(config, "STAND_URL", "http://clinic.test")
     with patch("voice.clinic.httpx.AsyncClient") as factory:
         client = factory.return_value.__aenter__.return_value
-        client.get = AsyncMock(
+        client.request = AsyncMock(
             return_value=httpx.Response(
                 200, json=data, request=httpx.Request("GET", "http://clinic.test/clinic")
             )
@@ -26,7 +26,7 @@ def test_clinic(monkeypatch, data):
             with pytest.raises(ValueError):
                 asyncio.run(clinic.get_facts())
         assert factory.call_args.kwargs["base_url"] == config.STAND_URL
-        client.get.assert_awaited_once_with("/clinic")
+        client.request.assert_awaited_once_with("GET", "/clinic")
 
 
 def response(text="Ответ", reason="stop", tokens=17):

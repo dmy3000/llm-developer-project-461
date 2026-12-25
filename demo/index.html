@@ -134,7 +134,10 @@ async function poll() {
       if (message.kind === "reply") await showReply(message);
       else {
         backgroundCount++;
-        enqueue(message.audio_url, bubble("background", [span("Ассистент, в фоне"), span(clock(message.at))], message.text));
+        const meta = [span("Ассистент, в фоне"), span(clock(message.at))];
+        if (message.audio_error) meta.push(span("Озвучка недоступна"));
+        const node = bubble("background", meta, message.text);
+        if (message.audio_url) enqueue(message.audio_url, node);
       }
     }
   } catch (error) { console.warn(error); }

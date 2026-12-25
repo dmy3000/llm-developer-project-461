@@ -1,13 +1,19 @@
 """Оркестрация голосового хода и история разговоров в памяти процесса."""
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
+from datetime import date
 from uuid import uuid4
 
-from voice import llm, tts
+from voice import actions, clinic, llm, slots, tts
 from voice.asr.base import Recognizer
 from voice.catalog import Catalog
+from voice.dates import MONTHS
+
+ACK = "Сейчас проверю расписание."
+logger = logging.getLogger(__name__)
 
 
 class InvalidAudio(ValueError):
@@ -59,20 +65,73 @@ class Templates:
             except Exception as error:
                 raise RuntimeError(f"Не удалось озвучить заготовку {item.id}") from error
 
+        self.ack = tts.render(ACK)
+
 
 class Assistant:
     def __init__(
-        self, recognizer: Recognizer, facts: dict[str, str], templates: Templates
+        self,
+        recognizer: Recognizer,
+        facts: dict[str, str],
+        templates: Templates,
+        doctors: list[dict[str, str]],
     ) -> None:
         self.recognizer = recognizer
         self.facts = facts
         self.templates = templates
+        self.doctors = doctors
+        self.today = date.fromisoformat(facts["today"])
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.background_audio: dict[str, bytes] = {}
         self.sessions: dict[str, Session] = {}
         self.turns: dict[str, Turn] = {}
         self._asr_lock = asyncio.Lock()
 
-    async def _reply(self, journal: Journal) -> bytes:
+    async def close(self) -> None:
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _offer(self, session_id: str, turn_id: str, request: slots.Slots) -> None:
         start = time.perf_counter()
+        day = request.day
+        message = {"kind": "background", "session_id": session_id, "turn_id": turn_id}
+        try:
+            doctor = next(d for d in self.doctors if d["id"] == request.doctor_id)
+            free = await clinic.get_slots(doctor["id"], day)
+            at = slots.nearest(free, request.at)
+            if at is None:
+                text = "На этот день свободного времени нет. Назовите другой день."
+            else:
+                text = (
+                    f"{doctor['name']}, {day.day} {MONTHS[day.month - 1]} в {at:%H:%M}. "
+                    "Записать вас? Скажите «да, записывайте» или «нет»."
+                )
+        except Exception:
+            logger.exception("Ошибка проверки расписания для хода %s", turn_id)
+            message["error"] = "schedule"
+            text = "Не удалось проверить расписание. Попробуйте ещё раз позже."
+
+        lookup_ms = elapsed_ms(start)
+        synthesis = time.perf_counter()
+        try:
+            spoken, audio = await asyncio.to_thread(tts.render, text)
+        except Exception:
+            logger.exception("Ошибка озвучки предложения для хода %s", turn_id)
+            message["audio_error"] = True
+        else:
+            name = f"{turn_id}-offer"
+            self.background_audio[name] = audio
+            message.update(audio_url=f"/audio/{name}.wav", tts_text=spoken)
+        message.update(
+            text=text,
+            at=time.time(),
+            latency_ms={"slots": lookup_ms, "tts": elapsed_ms(synthesis)},
+        )
+        self.sessions[session_id].messages.append(message)
+
+    async def _reply(self, journal: Journal, start: float) -> bytes:
         try:
             match = await asyncio.to_thread(self.templates.catalog.match, journal.transcript)
         except Exception as error:
@@ -120,7 +179,19 @@ class Assistant:
                 raise InvalidAudio("В записи не распознана речь")
             journal = Journal(transcript=transcript)
             journal.latency_ms["asr"] = elapsed_ms(asr_start)
-            audio = await self._reply(journal)
+            route = time.perf_counter()
+            booking = None
+            if actions.detect(transcript) == "book":
+                parsed = slots.parse(transcript, self.doctors, self.today)
+                if parsed.valid and parsed.doctor_id and parsed.day:
+                    booking = parsed
+            if booking:
+                journal.source = "action"
+                journal.text = ACK
+                journal.tts_text, audio = self.templates.ack
+                journal.latency_ms.update(route=elapsed_ms(route), llm=0.0, tts=0.0)
+            else:
+                audio = await self._reply(journal, route)
             turn_id = uuid4().hex
             reply = {
                 "turn_id": turn_id,
@@ -133,4 +204,8 @@ class Assistant:
             # Публикуем результат целиком, без переключения между корутинами.
             self.turns[turn_id] = Turn(journal, audio)
             session.messages.append({**reply, "kind": "reply", "at": time.time()})
+            if booking:
+                task = asyncio.create_task(self._offer(session_id, turn_id, booking))
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
             return reply

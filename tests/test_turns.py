@@ -1,5 +1,7 @@
 import asyncio
 import time
+from datetime import date
+from datetime import time as at
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -8,11 +10,13 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from stand.server import DOCTORS
 from voice import catalog, clinic, config, llm, tts
 from voice.app import app
 from voice.assistant import Assistant, Templates
 from voice.normalize import normalize
 
+FACTS = {"name": "Клиника", "today": "2026-12-01", "hours": "С 9 до 20"}
 FIXTURES = Path(__file__).parent / "fixtures"
 RECORDING = (FIXTURES / "generated_braces.wav").read_bytes()
 QUESTION = "Подойдут ли мне брекеты в сорок лет?"
@@ -39,7 +43,9 @@ def services(monkeypatch):
     monkeypatch.setattr(
         config, "ASR_FIXTURES", str(config.ROOT / "tests/fixtures/transcripts.json")
     )
-    monkeypatch.setattr(clinic, "get_facts", AsyncMock(return_value={"name": "Клиника"}))
+    monkeypatch.setattr(clinic, "_request", AsyncMock(side_effect=AssertionError))
+    monkeypatch.setattr(clinic, "get_facts", AsyncMock(return_value=FACTS))
+    monkeypatch.setattr(clinic, "get_doctors", AsyncMock(return_value=DOCTORS))
     monkeypatch.setattr(llm, "answer", AsyncMock(return_value=("С 9 до 20.", 11)))
     voice = Mock()
 
@@ -56,7 +62,8 @@ def services(monkeypatch):
 def client(services):
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        assert services.synthesize_wav.call_count == 6
+        assert services.synthesize_wav.call_count == 7
+        assert services.synthesize_wav.call_args.args[0] == "Сейчас проверю расписание."
         services.synthesize_wav.reset_mock()
         catalog.embed.reset_mock()
         yield client
@@ -73,7 +80,7 @@ def test_turn_contract_and_actual_calls(services, client):
     assert reply["session_id"] == "s1"
     assert log["text"] == reply["text"] == "С 9 до 20."
     assert log["tts_text"] == "С девяти до двадцати."
-    llm.answer.assert_awaited_once_with(QUESTION, {"name": "Клиника"})
+    llm.answer.assert_awaited_once_with(QUESTION, FACTS)
     services.synthesize_wav.assert_called_once()
     assert services.synthesize_wav.call_args.args[0] == log["tts_text"]
     assert log["llm_calls"] == log["tts_calls"] == 1
@@ -151,7 +158,9 @@ def test_session_order_and_isolation(services):
             return question, 1
 
         llm.answer.side_effect = answer
-        assistant = Assistant(Mock(transcribe=lambda data: data.decode()), {}, Templates())
+        assistant = Assistant(
+            Mock(transcribe=lambda data: data.decode()), FACTS, Templates(), DOCTORS
+        )
         services.synthesize_wav.reset_mock()
         first = asyncio.create_task(assistant.turn("one", "А".encode()))
         await asyncio.wait_for(started.wait(), 3)
@@ -250,4 +259,189 @@ def test_failed_preparation_prevents_startup(services, monkeypatch):
         pytest.fail("Запуск с неполным каталогом")
     assert services.synthesize_wav.call_count == 3
     assert not hasattr(app.state, "assistant")
+    llm.answer.assert_not_called()
+
+
+def make_assistant(services):
+    assistant = Assistant(Mock(transcribe=lambda data: data.decode()), FACTS, Templates(), DOCTORS)
+    services.synthesize_wav.reset_mock()
+    catalog.embed.reset_mock()
+    return assistant
+
+
+def test_background_does_not_block_turns_or_mix_conversations(services, monkeypatch):
+    async def scenario():
+        started = {key: asyncio.Event() for key in ("smirnova", "ivanov")}
+        release = {key: asyncio.Event() for key in started}
+
+        async def lookup(doctor_id, day):
+            started[doctor_id].set()
+            await release[doctor_id].wait()
+            return [at(14, 30)] if doctor_id == "smirnova" else [at(10, 30), at(9, 30)]
+
+        lookup_mock = AsyncMock(side_effect=lookup)
+        monkeypatch.setattr(clinic, "get_slots", lookup_mock)
+        assistant = make_assistant(services)
+        async with asyncio.timeout(4):
+            one = await assistant.turn("one", "Запишите к Смирновой 5 декабря в 14:30".encode())
+            await started["smirnova"].wait()
+            (first_task,) = assistant.tasks
+            first_log = assistant.turns[one["turn_id"]].journal
+            assert first_log.source == "action" and first_log.score is None
+            assert first_log.text == first_log.tts_text == "Сейчас проверю расписание."
+            assert first_log.llm_calls == first_log.tts_calls == 0
+            assert [m["kind"] for m in assistant.sessions["one"].messages] == ["reply"]
+            two = await assistant.turn("two", "Запишите к Иванову 7 декабря в 10 утра".encode())
+            await started["ivanov"].wait()
+            (second_task,) = assistant.tasks - {first_task}
+            assert assistant.turns[one["turn_id"]].audio is assistant.turns[two["turn_id"]].audio
+            catalog.embed.assert_not_called()
+            llm.answer.assert_not_called()
+            services.synthesize_wav.assert_not_called()
+
+            follow_up = await assistant.turn("one", "Какой у клиники режим работы?".encode())
+            assert follow_up["source"] == "template"
+            release["ivanov"].set()
+            await second_task
+            assert not first_task.done()
+            assert len(assistant.sessions["one"].messages) == 2
+            release["smirnova"].set()
+            await first_task
+
+        lookup_mock.assert_any_await("smirnova", date(2026, 12, 5))
+        lookup_mock.assert_any_await("ivanov", date(2026, 12, 7))
+        assert lookup_mock.await_count == services.synthesize_wav.call_count == 2
+        for reply, expected in [
+            (one, "Смирнова, 5 декабря в 14:30"),
+            (two, "Иванов, 7 декабря в 09:30"),
+        ]:
+            session = assistant.sessions[reply["session_id"]]
+            (msg,) = [m for m in session.messages if m["kind"] == "background"]
+            assert msg["turn_id"] == reply["turn_id"]
+            assert expected in msg["text"] and "Записать вас?" in msg["text"]
+            assert msg["tts_text"] == normalize(msg["text"])
+            assert not any(c.isdigit() for c in msg["tts_text"])
+            assert msg["audio_url"] != reply["audio_url"]
+        assert first_log.tts_calls == 0 and not assistant.tasks
+        llm.answer.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "result,expected",
+    [
+        ([], "Назовите другой день"),
+        ([at(12), at(9)], "09:00"),
+        (TimeoutError(), "Не удалось проверить расписание"),
+        (ValueError(), "Не удалось проверить расписание"),
+    ],
+)
+def test_background_outcomes(services, monkeypatch, result, expected):
+    async def scenario():
+        assistant = make_assistant(services)
+        lookup = AsyncMock(side_effect=[result])
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        await assistant.turn("s", "Запишите к Смирновой на 6 декабря".encode())
+        await asyncio.gather(*assistant.tasks)
+        reply, message = assistant.sessions["s"].messages
+        assert reply["kind"] == "reply" and message["kind"] == "background"
+        assert expected in message["text"]
+        assert ("error" in message) == isinstance(result, Exception)
+        assert message["audio_url"] and message["tts_text"]
+        lookup.assert_awaited_once()
+        services.synthesize_wav.assert_called_once()
+
+    asyncio.run(scenario())
+
+
+def test_no_broken_audio_link_on_background_synthesis_error(services, monkeypatch):
+    async def scenario():
+        assistant = make_assistant(services)
+        monkeypatch.setattr(clinic, "get_slots", AsyncMock(return_value=[at(10)]))
+        monkeypatch.setattr(tts, "render", Mock(side_effect=RuntimeError()))
+        await assistant.turn("s", "Запишите к Иванову завтра".encode())
+        await asyncio.gather(*assistant.tasks)
+        reply, message = assistant.sessions["s"].messages
+        assert reply["audio_url"]
+        assert message["audio_error"] and "audio_url" not in message
+        assert "10:00" in message["text"]
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_cancels_pending_lookup(services, monkeypatch):
+    async def scenario():
+        assistant = make_assistant(services)
+        entered = asyncio.Event()
+
+        async def lookup(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        await assistant.turn("s", "Запишите к Иванову завтра".encode())
+        await asyncio.wait_for(entered.wait(), 2)
+        (task,) = assistant.tasks
+        await asyncio.wait_for(assistant.close(), 2)
+        assert task.cancelled() and not assistant.tasks
+        assert len(assistant.sessions["s"].messages) == 1
+        services.synthesize_wav.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_only_complete_booking_starts_lookup(services, monkeypatch):
+    async def scenario():
+        assistant = make_assistant(services)
+        lookup = AsyncMock()
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        for text in (
+            "Хочу записаться на приём",
+            "Запишите меня на завтра",
+            "Запишите к Иванову",
+            "Отмените запись к Иванову завтра",
+            "Перенесите мою запись к Иванову на завтра",
+            "Запишите к Иванову 32 декабря",
+            "Запишите к Иванову завтра в 29:70",
+            "Не записывайте к Иванову на завтра",
+            "Да, записывайте",
+        ):
+            assert (await assistant.turn("s", text.encode()))["source"] == "generated"
+            assert not assistant.tasks
+        lookup.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "fixture,doctor,day,free,expected",
+    [
+        ("book_full", "smirnova", "2026-12-05", ["14:00", "14:30"], "Смирнова, 5 декабря в 14:30"),
+        ("book_busy", "ivanov", "2026-12-07", ["10:30", "09:30"], "Иванов, 7 декабря в 09:30"),
+        ("book_sunday", "smirnova", "2026-12-06", [], "Назовите другой день"),
+    ],
+)
+def test_booking_only_reads_schedule(services, client, fixture, doctor, day, free, expected):
+    query = {"doctor_id": doctor, "date": day}
+    clinic._request.side_effect = None
+    clinic._request.return_value = {**query, "free": [f"{day}T{slot}" for slot in free]}
+    reply = send(client, data=(FIXTURES / f"{fixture}.wav").read_bytes()).json()
+    assert reply["source"] == "action"
+    journal = client.get("/turns/" + reply["turn_id"]).json()
+    assert journal["tts_calls"] == journal["llm_calls"] == 0
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        messages = client.get("/sessions/s1/messages").json()
+        if len(messages) > 1:
+            break
+        time.sleep(0.01)
+    first, offer = messages
+    assert (first["kind"], offer["kind"]) == ("reply", "background")
+    assert expected in offer["text"]
+    assert client.get(offer["audio_url"]).content.startswith(b"RIFF")
+    assert client.get("/turns/" + reply["turn_id"]).json() == journal
+    clinic._request.assert_awaited_once_with("GET", "/slots", params=query)
+    services.synthesize_wav.assert_called_once()
+    catalog.embed.assert_not_called()
     llm.answer.assert_not_called()

@@ -9,9 +9,13 @@ _RULES = (
 )
 
 
+def declines_booking(text: str) -> bool:
+    return bool(re.search(r"\bне\s+(?:надо\s+|хочу\s+)?(?:запис|запиш)", text.casefold()))
+
+
 def detect(text: str) -> str | None:
     text = text.casefold().replace("ё", "е")
-    if re.search(r"\bне\s+(?:надо\s+|хочу\s+)?(?:запис|запиш|перен|отмен)", text):
+    if declines_booking(text) or re.search(r"\bне\s+(?:надо\s+|хочу\s+)?(?:перен|отмен)", text):
         return None
     for action, pattern in _RULES:
         if re.search(rf"\b(?:{pattern})\b", text):

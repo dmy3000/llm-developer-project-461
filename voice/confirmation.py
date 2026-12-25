@@ -40,32 +40,19 @@ class Pending:
         return f"{self.doctor_name}, {at.day} {MONTHS[at.month - 1]} в {at:%H:%M}."
 
 
-def decision(text: str, offered: bool) -> Literal["yes", "no", "unclear"] | None:
+# Проверяем согласие целиком: неизвестное продолжение может менять условия приёма.
+_CONSENT = re.compile(
+    r"да(?: пожалуйста)?(?: (?:записывайте|запишите|оформляйте|запиши)(?: меня)?"
+    r"| подтверждаю(?: запись)?| согласен| согласна| да)?(?: пожалуйста| спасибо)?"
+)
+
+
+def decision(text: str, offered: bool) -> Literal["yes", "no", "qualified", "unclear"] | None:
     words = re.findall(r"\w+", text.casefold())
     if words and words[0] == "нет":
         return "no"
     if words and words[0] == "да":
-        if any(
-            w
-            in {
-                "нет",
-                "не",
-                "но",
-                "только",
-                "лучше",
-                "завтра",
-                "послезавтра",
-                "позже",
-                "раньше",
-                "погодите",
-                "стоп",
-            }
-            or w.startswith(("отмен", "перен", "вместо", "откаж", "передум", "друг", "подожд"))
-            or w.isdigit()
-            for w in words[1:]
-        ):
-            return "unclear"
-        return "yes"
+        return "yes" if "?" not in text and _CONSENT.fullmatch(" ".join(words)) else "qualified"
     if offered and len(words) <= 2:
         return "unclear"
     return None

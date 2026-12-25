@@ -11,7 +11,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from stand.server import DOCTORS
-from voice import catalog, clinic, config, confirmation, llm, tts
+from voice import booking, catalog, clinic, config, confirmation, llm, tts
 from voice.app import app
 from voice.assistant import Assistant, Templates
 from voice.normalize import normalize
@@ -62,7 +62,7 @@ def services(monkeypatch):
 def client(services):
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        fixed = ("Сейчас проверю расписание.", *confirmation.FIXED)
+        fixed = (*booking.prompts(DOCTORS), *confirmation.FIXED)
         calls = services.synthesize_wav.call_args_list
         assert len(calls) == 6 + len(fixed)
         assert [c.args[0] for c in calls[6:]] == [normalize(text) for text in fixed]
@@ -161,7 +161,7 @@ def test_session_order_and_isolation(services):
 
         llm.answer.side_effect = answer
         assistant = Assistant(
-            Mock(transcribe=lambda data: data.decode()), FACTS, Templates(), DOCTORS
+            Mock(transcribe=lambda data: data.decode()), FACTS, Templates(DOCTORS), DOCTORS
         )
         services.synthesize_wav.reset_mock()
         first = asyncio.create_task(assistant.turn("one", "А".encode()))
@@ -265,7 +265,9 @@ def test_failed_preparation_prevents_startup(services, monkeypatch):
 
 
 def make_assistant(services):
-    assistant = Assistant(Mock(transcribe=lambda data: data.decode()), FACTS, Templates(), DOCTORS)
+    assistant = Assistant(
+        Mock(transcribe=lambda data: data.decode()), FACTS, Templates(DOCTORS), DOCTORS
+    )
     services.synthesize_wav.reset_mock()
     catalog.embed.reset_mock()
     return assistant
@@ -402,13 +404,18 @@ def test_only_complete_booking_starts_lookup(services, monkeypatch):
             "Хочу записаться на приём",
             "Запишите меня на завтра",
             "Запишите к Иванову",
-            "Отмените запись к Иванову завтра",
-            "Перенесите мою запись к Иванову на завтра",
             "Запишите к Иванову 32 декабря",
             "Запишите к Иванову завтра в 29:70",
+        ):
+            assert (await assistant.turn(text, text.encode()))["source"] == "clarify"
+            assert not assistant.tasks
+        llm.answer.assert_not_called()
+        for text in (
+            "Отмените запись к Иванову завтра",
+            "Перенесите мою запись к Иванову на завтра",
             "Не записывайте к Иванову на завтра",
         ):
-            assert (await assistant.turn("s", text.encode()))["source"] == "generated"
+            assert (await assistant.turn(text, text.encode()))["source"] == "generated"
             assert not assistant.tasks
         lookup.assert_not_called()
 
@@ -446,3 +453,163 @@ def test_booking_only_reads_schedule(services, client, fixture, doctor, day, fre
     services.synthesize_wav.assert_called_once()
     catalog.embed.assert_not_called()
     llm.answer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "report,specialty,urgent",
+    [
+        ("болит зуб", "терапевт", True),
+        ("болят зубы", "терапевт", True),
+        ("зубная боль", "терапевт", True),
+        ("мне больно", "терапевт", True),
+        ("ноет зуб", "терапевт", True),
+        ("поменять пломбу", "терапевт", False),
+        ("кариес, зуб не болит", "терапевт", False),
+        ("на удаление", "хирург", False),
+        ("болит зуб мудрости", "хирург", True),
+        ("опухла щека", "хирург", False),
+        ("щека опухла", "хирург", False),
+        ("из-за брекетов больно", "ортодонт", True),
+        ("исправление прикуса", "ортодонт", False),
+        ("чистка зубов", "гигиенист", False),
+        ("налёт", "гигиенист", False),
+        ("ничего не болит", None, False),
+    ],
+)
+def test_specialty_and_urgency_are_independent(report, specialty, urgent):
+    result, pain = booking.complaint(report)
+    assert result == specialty and bool(pain) is urgent
+
+
+def test_collect_booking_without_generation_or_writes(services, monkeypatch):
+    async def scenario():
+        bot = make_assistant(services)
+        lookup = AsyncMock(return_value=[at(11), at(9)])
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        for sid, questions, last, doctor, day, hour in [
+            (
+                "one",
+                ["Хочу записаться", "К ортодонту Кузнецову", "На 32 декабря"],
+                "На 10 декабря в 11:00",
+                "kuznetsov",
+                10,
+                11,
+            ),
+            ("two", ["Хочу записаться", "Пока не знаю"], "У меня болит зуб", "smirnova", 1, 9),
+            ("three", ["Хочу записаться на чистку"], "На 10 декабря в 11:00", "orlova", 10, 11),
+        ]:
+            lookup.reset_mock()
+            services.synthesize_wav.reset_mock()
+            replies = []
+            for line in questions:
+                reply = await bot.turn(sid, line.encode())
+                replies.append(reply["text"])
+                assert reply["source"] == "clarify" and not reply["background_expected"]
+                assert bot.turns[reply["turn_id"]].audio.startswith(b"RIFF")
+                assert not bot.tasks and bot.sessions[sid].pending is None
+            lookup.assert_not_called()
+            if sid == "one":
+                assert replies == [booking.ASK_DOCTOR, booking.ASK_DATE, booking.BAD_DATE]
+            if sid == "two":
+                assert "беспокоит" in replies[0] and all(
+                    d["surname"] in replies[1] for d in DOCTORS
+                )
+            if sid == "three":
+                assert "гигиенист" in replies[0] and "день" in replies[0]
+            services.synthesize_wav.assert_not_called()
+            done = await bot.turn(sid, last.encode())
+            assert done["source"] == "action" and done["background_expected"]
+            if sid == "two":
+                assert "терапевт" in done["text"]
+            await asyncio.gather(*bot.tasks)
+            lookup.assert_awaited_once_with(doctor, date(2026, 12, day))
+            services.synthesize_wav.assert_called_once()
+            session = bot.sessions[sid]
+            pending = session.pending
+            assert session.draft is None and pending.doctor_id == doctor
+            assert pending.start.hour == hour and pending.start.day == day
+            assert session.messages[-1]["turn_id"] == done["turn_id"]
+            assert pending.label in session.messages[-1]["text"]
+        for turn in bot.turns.values():
+            assert turn.journal.llm_calls == turn.journal.tts_calls == 0
+            assert turn.journal.tts_text == normalize(turn.journal.text)
+        clinic._request.assert_not_called()
+        catalog.embed.assert_not_called()
+        llm.answer.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_draft_isolation_and_information_during_collection(services, monkeypatch):
+    async def scenario():
+        bot = make_assistant(services)
+        lookup = AsyncMock(return_value=[at(11), at(15)])
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        await bot.turn("a", "Запишите на 9 декабря в 15:00".encode())
+        await bot.turn("b", "Запишите к Иванову".encode())
+        info = await bot.turn("a", "Сколько стоит профессиональная чистка зубов?".encode())
+        assert info["source"] == "template"
+        draft = bot.sessions["a"].draft
+        assert draft.doctor_id is None and draft.day == date(2026, 12, 9)
+        assert bot.sessions["b"].draft.doctor_id == "ivanov"
+        await bot.turn("b", "К Кузнецову".encode())
+        await bot.turn("a", "На 10 декабря".encode())
+        lookup.assert_not_called()
+        await asyncio.gather(
+            bot.turn("a", "К Орловой".encode()), bot.turn("b", "На 11 декабря в 11".encode())
+        )
+        await asyncio.gather(*bot.tasks)
+        assert bot.sessions["a"].pending.start.isoformat() == "2026-12-10T15:00:00"
+        assert bot.sessions["b"].pending.start.isoformat() == "2026-12-11T11:00:00"
+        lookup.assert_any_await("orlova", date(2026, 12, 10))
+        lookup.assert_any_await("kuznetsov", date(2026, 12, 11))
+        clinic._request.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "lines,doctor,day,hour",
+    [
+        (
+            [
+                "Запишите на 10 декабря",
+                "На 32 декабря в 11:00",
+                "У меня болит зуб",
+                "На 12 декабря",
+            ],
+            "smirnova",
+            12,
+            11,
+        ),
+        (["Запишите к Иванову на завтра в 25:00", "На 10 декабря", "В 15:00"], "ivanov", 10, 15),
+        (["Запишите к хирургу Смирновой, болит зуб", "К Иванову"], "ivanov", 1, 9),
+        (["Запишите к Иванову", "У меня болит зуб"], "ivanov", 1, 9),
+        (["Хочу записаться на удаление зуба мудрости", "Он сильно болит"], "ivanov", 1, 9),
+        (["Запишите на брекеты", "Мне больно"], "kuznetsov", 1, 9),
+        (["Запишите на удаление", "К Орловой завтра"], "orlova", 2, 9),
+        (["Запишите на чистку", "К Иванову на 10 декабря в 15"], "ivanov", 10, 15),
+        (["Запишите к Иванову в декабре, болит зуб", "На 10 декабря"], "ivanov", 10, 9),
+        (["Запишите на число, болит зуб", "На 10 декабря"], "smirnova", 10, 9),
+        (["Запишите в 11:00", "В 15:00", "К Иванову завтра"], "ivanov", 2, 15),
+    ],
+)
+def test_preserve_valid_fields_and_block_bad_inputs(
+    services, monkeypatch, lines, doctor, day, hour
+):
+    async def scenario():
+        bot = make_assistant(services)
+        lookup = AsyncMock(return_value=[at(15), at(11), at(9)])
+        monkeypatch.setattr(clinic, "get_slots", lookup)
+        for line in lines[:-1]:
+            reply = await bot.turn("s", line.encode())
+            assert reply["source"] == "clarify" and not bot.tasks
+        lookup.assert_not_called()
+        last = await bot.turn("s", lines[-1].encode())
+        assert last["source"] == "action"
+        await asyncio.gather(*bot.tasks)
+        lookup.assert_awaited_once_with(doctor, date(2026, 12, day))
+        assert bot.sessions["s"].pending.start.hour == hour
+        clinic._request.assert_not_called()
+
+    asyncio.run(scenario())

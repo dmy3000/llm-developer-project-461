@@ -17,7 +17,7 @@ async def lifespan(app: FastAPI):
     facts = await clinic.get_facts()
     doctors = await clinic.get_doctors()
     recognizer = await asyncio.to_thread(asr.make_recognizer)
-    templates = await asyncio.to_thread(Templates)
+    templates = await asyncio.to_thread(Templates, doctors)
     assistant = Assistant(recognizer, facts, templates, doctors)
     app.state.assistant = assistant
     try:

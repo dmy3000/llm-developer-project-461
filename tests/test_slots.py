@@ -26,8 +26,8 @@ TODAY = date(2026, 12, 1)
         ("Сегодня в 09:00", Slots(None, TODAY, time(9))),
         ("На 1 декабря", Slots(None, TODAY, None)),
         ("Хочу записаться на приём.", Slots(None, None, None)),
-        ("К хирургу Смирновой", Slots(None, None, None)),
-        ("Иванову или Кузнецову", Slots(None, None, None)),
+        ("К хирургу Смирновой", Slots(None, None, None, ambiguous_doctor=True)),
+        ("Иванову или Кузнецову", Slots(None, None, None, ambiguous_doctor=True)),
     ],
 )
 def test_parse(text, expected):
@@ -46,3 +46,18 @@ def test_nearest():
     assert nearest(free, time(10, 30)) == time(10, 30)
     assert nearest(free, time(10)) == time(9, 30)
     assert nearest(free, time(10, 1)) == time(10, 30)
+
+
+@pytest.mark.parametrize(
+    "text", ["на 32 декабря", "на декабрь", "в декабре", "число", "на какое число"]
+)
+def test_invalid_day_does_not_hide_time(text):
+    fields = parse(f"к Иванову {text} в 11:15", DOCTORS, TODAY)
+    assert fields.invalid_day and fields.day is None
+    assert fields.doctor_id == "ivanov" and fields.at == time(11, 15)
+
+
+def test_invalid_time_does_not_hide_day():
+    fields = parse("к Иванову завтра в 29:70", DOCTORS, TODAY)
+    assert fields.invalid_time and fields.at is None
+    assert fields.doctor_id == "ivanov" and fields.day == date(2026, 12, 2)

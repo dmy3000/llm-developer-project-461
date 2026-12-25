@@ -3,16 +3,16 @@
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 
-from voice import actions, clinic, confirmation, llm, slots, tts
+from voice import actions, booking, clinic, confirmation, llm, slots, tts
 from voice.asr.base import Recognizer
+from voice.booking import Draft
 from voice.catalog import Catalog
 from voice.confirmation import Pending
 
-ACK = "Сейчас проверю расписание."
 logger = logging.getLogger(__name__)
 
 
@@ -30,27 +30,78 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     search_id: str | None = None
     pending: Pending | None = None
+    draft: Draft | None = None
 
-    def decide(self, text: str, visible: Pending | None) -> tuple[str, str, Pending | None] | None:
+    def route(
+        self, text: str, visible: Pending | None, doctors: list[dict], today: date
+    ) -> tuple[str, str, Pending | Draft | None] | None:
         choice = confirmation.decision(text, visible is not None)
-        if choice is None:
+        intent = actions.detect(text)
+        if self.pending and self.pending.phase != "ready":
+            if choice or intent == "book":
+                if self.pending.phase == "running":
+                    return "action", confirmation.BUSY, None
+                if choice == "yes" and visible is self.pending:
+                    return "action", confirmation.CHECK, visible
+                return "clarify", confirmation.UNKNOWN, None
             return None
-        if visible is None or visible is not self.pending:
-            if choice == "no":
-                self.search_id = None
-            return "clarify", confirmation.EMPTY, None
-        if visible.phase == "running":
-            return "action", confirmation.BUSY, None
-        if visible.phase == "uncertain":
-            if choice == "yes":
-                return "action", confirmation.CHECK, visible
-            return "clarify", confirmation.UNKNOWN, None
-        if choice == "no":
-            self.pending = None
+
+        active = self.draft is not None or self.pending is not None
+        if active and (actions.declines_booking(text) or intent in ("cancel", "reschedule")):
+            self.pending = self.draft = self.search_id = None
             return "action", confirmation.DECLINE, None
-        if choice == "yes":
-            return "action", confirmation.CONFIRM, visible
-        return "clarify", confirmation.ASK, None
+        if choice == "no":
+            self.search_id = self.draft = None
+            if visible is not None and visible is self.pending:
+                self.pending = None
+                return "action", confirmation.DECLINE, None
+            return "clarify", confirmation.EMPTY, None
+
+        if not active and intent != "book" and not choice:
+            return None
+        if booking.informational(text):
+            return None
+
+        fields = slots.parse(text, doctors, today)
+        # Изменение условий важнее начального «да» и правила про короткий ответ.
+        # «Да, запишите к ...» уточняет предложение, «Хочу записаться» начинает новое.
+        new_request = intent == "book" and choice not in ("yes", "qualified")
+        doctor_selected = self.pending is not None or bool(self.draft and self.draft.doctor_id)
+        specialty, pain = (
+            booking.complaint(text, doctor_selected=doctor_selected and not new_request)
+            if active or intent == "book"
+            else (None, None)
+        )
+        correction = fields.mentioned or specialty is not None or pain is not None
+        if choice and not (active and correction) and not new_request:
+            if visible is None or visible is not self.pending:
+                return "clarify", confirmation.EMPTY, None
+            if choice == "yes":
+                return "action", confirmation.CONFIRM, visible
+            return "clarify", confirmation.ASK, None
+
+        if new_request:
+            draft = Draft()
+        elif self.pending and correction:
+            previous = self.pending
+            draft = Draft(
+                None if specialty else previous.doctor_id,
+                previous.start.date(),
+                previous.start.time(),
+            )
+        elif self.draft and (not self.search_id or correction):
+            draft = self.draft
+        else:
+            return None
+
+        self.pending = self.search_id = None
+        draft = draft.update(fields, specialty, pain, doctors)
+        question = draft.question(doctors)
+        if question:
+            self.draft = replace(draft, asked_doctor=draft.doctor_id is None)
+            return "clarify", booking.announce(draft.inferred, question), None
+        self.draft = draft
+        return "action", booking.announce(draft.inferred, booking.ACK), draft
 
 
 @dataclass
@@ -79,7 +130,7 @@ def elapsed_ms(start: float) -> float:
 class Templates:
     """Каталог и его озвучка на время работы ассистента."""
 
-    def __init__(self) -> None:
+    def __init__(self, doctors: list[dict]) -> None:
         self.catalog = Catalog()
         self.audio: dict[str, tuple[str, bytes]] = {}
         for item in self.catalog.items.values():
@@ -88,7 +139,9 @@ class Templates:
             except Exception as error:
                 raise RuntimeError(f"Не удалось озвучить заготовку {item.id}") from error
 
-        self.fixed = {text: tts.render(text) for text in (ACK, *confirmation.FIXED)}
+        self.fixed = {
+            text: tts.render(text) for text in (*booking.prompts(doctors), *confirmation.FIXED)
+        }
 
 
 class Assistant:
@@ -116,22 +169,28 @@ class Assistant:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _offer(self, session_id: str, turn_id: str, request: slots.Slots) -> None:
+    async def _offer(self, session_id: str, turn_id: str, request: Draft) -> None:
         start = time.perf_counter()
         session = self.sessions[session_id]
         pending = None
         error = None
         try:
             doctor = next(d for d in self.doctors if d["id"] == request.doctor_id)
-            free = await clinic.get_slots(doctor["id"], request.day)
-            at = slots.nearest(free, request.at)
-            if at is None:
-                text = "На этот день свободного времени нет. Назовите другой день."
+            days = 1 if request.day else 7
+            for offset in range(days):
+                if session.search_id != turn_id:
+                    return
+                day = request.day or (self.today + timedelta(days=offset))
+                free = await clinic.get_slots(doctor["id"], day)
+                at = slots.nearest(free, request.at if request.day else None)
+                if at is not None:
+                    pending = Pending(
+                        doctor["id"], doctor["name"], datetime.combine(day, at), turn_id
+                    )
+                    text = f"{pending.label} Записать вас? Скажите «да, записывайте» или «нет»."
+                    break
             else:
-                pending = Pending(
-                    doctor["id"], doctor["name"], datetime.combine(request.day, at), turn_id
-                )
-                text = f"{pending.label} Записать вас? Скажите «да, записывайте» или «нет»."
+                text = booking.NO_DAY if request.day else booking.NO_WEEK
         except Exception:
             logger.exception("Ошибка проверки расписания для хода %s", turn_id)
             error = "schedule"
@@ -145,6 +204,10 @@ class Assistant:
                 return
             session.search_id = None
             session.pending = pending if audio and not error else None
+            session.draft = None
+            if session.pending is None:
+                # Только явная дата возобновляет поиск после пустой недели или сбоя.
+                session.draft = replace(request, day=None, require_day=True)
             self._publish(session, message, audio, "offer")
 
     async def _book(
@@ -241,29 +304,16 @@ class Assistant:
             route = time.perf_counter()
             turn_id = uuid4().hex
             work = None
-            decision = session.decide(transcript, visible)
+            decision = session.route(transcript, visible, self.doctors, self.today)
             if decision:
-                journal.source, journal.text, pending = decision
-                if pending:
-                    check_only = pending.phase == "uncertain"
-                    pending.phase = "running"
-                    work = self._book(session_id, turn_id, pending, check_only)
-            elif actions.detect(transcript) == "book":
-                pending = session.pending
-                if pending and pending.phase != "ready":
-                    journal.source = "clarify"
-                    journal.text = (
-                        confirmation.BUSY if pending.phase == "running" else confirmation.UNKNOWN
-                    )
-                else:
-                    session.pending = None
-                    session.search_id = None
-                    parsed = slots.parse(transcript, self.doctors, self.today)
-                    if parsed.valid and parsed.doctor_id and parsed.day:
-                        session.search_id = turn_id
-                        journal.source = "action"
-                        journal.text = ACK
-                        work = self._offer(session_id, turn_id, parsed)
+                journal.source, journal.text, action = decision
+                if isinstance(action, Pending):
+                    check_only = action.phase == "uncertain"
+                    action.phase = "running"
+                    work = self._book(session_id, turn_id, action, check_only)
+                elif isinstance(action, Draft):
+                    session.search_id = turn_id
+                    work = self._offer(session_id, turn_id, action)
             if journal.source:
                 journal.tts_text, audio = self.templates.fixed[journal.text]
                 journal.latency_ms.update(route=elapsed_ms(route), llm=0.0, tts=0.0)

@@ -86,12 +86,18 @@ def _start(value: datetime) -> str:
     return value.isoformat(timespec="minutes")
 
 
-async def create_appointment(session_id: str, doctor_id: str, start: datetime) -> dict:
+async def create_appointment(
+    session_id: str, doctor_id: str, start: datetime, *, idempotency_key: str | None = None
+) -> dict:
+    if idempotency_key is None:
+        idempotency_key = uuid4().hex
+    elif not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise ValueError("Не указан ключ идемпотентности")
     if not session_id.strip() or not doctor_id.strip():
         raise ValueError("Не указан пациент или врач")
     body = {"patient": session_id, "doctor_id": doctor_id, "start": _start(start)}
     data = _record(
-        await _request("POST", "/appointments", json={**body, "idempotency_key": uuid4().hex})
+        await _request("POST", "/appointments", json={**body, "idempotency_key": idempotency_key})
     )
     if any(data[k] != v for k, v in body.items()):
         raise ValueError("Созданная запись не соответствует запросу")

@@ -73,7 +73,7 @@ let recorder = null, stream = null, meterStop = null;
 let busy = false;
 // Журнал автопрогона: когда начинал звучать каждый файл, по нему собирается звук ролика.
 const demoLog = [];
-let backgroundCount = 0;
+const backgroundTurns = new Set();
 
 function newSession() { return "demo-" + Date.now().toString(36); }
 function setStatus(text) { statusLine.textContent = text; }
@@ -133,7 +133,7 @@ async function poll() {
       const message = messages[seen];
       if (message.kind === "reply") await showReply(message);
       else {
-        backgroundCount++;
+        backgroundTurns.add(message.turn_id);
         const meta = [span("Ассистент, в фоне"), span(clock(message.at))];
         if (message.audio_error) meta.push(span("Озвучка недоступна"));
         const node = bubble("background", meta, message.text);
@@ -271,13 +271,12 @@ async function autoRun() {
     demoLog.push({ at: Date.now(), url: line.voice_url });
     await new Promise(resolve => { voice.onended = resolve; });
     mic.classList.remove("rec");
-    const before = backgroundCount;
     const turn = await send(blob);
     window.demoTurns.push({ text: line.text, turn_id: turn?.turn_id, background: false });
-    if (turn?.source === "action") {
+    if (turn?.background_expected) {
       const deadline = Date.now() + 30000;
-      while (backgroundCount === before && Date.now() < deadline) await sleep(200);
-      window.demoTurns.at(-1).background = backgroundCount > before;
+      while (!backgroundTurns.has(turn.turn_id) && Date.now() < deadline) await sleep(200);
+      window.demoTurns.at(-1).background = backgroundTurns.has(turn.turn_id);
     }
     while (!idle()) await sleep(200);
     await sleep(1200);

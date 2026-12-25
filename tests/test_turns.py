@@ -11,7 +11,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from stand.server import DOCTORS
-from voice import catalog, clinic, config, llm, tts
+from voice import catalog, clinic, config, confirmation, llm, tts
 from voice.app import app
 from voice.assistant import Assistant, Templates
 from voice.normalize import normalize
@@ -62,8 +62,10 @@ def services(monkeypatch):
 def client(services):
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        assert services.synthesize_wav.call_count == 7
-        assert services.synthesize_wav.call_args.args[0] == "Сейчас проверю расписание."
+        fixed = ("Сейчас проверю расписание.", *confirmation.FIXED)
+        calls = services.synthesize_wav.call_args_list
+        assert len(calls) == 6 + len(fixed)
+        assert [c.args[0] for c in calls[6:]] == [normalize(text) for text in fixed]
         services.synthesize_wav.reset_mock()
         catalog.embed.reset_mock()
         yield client
@@ -405,7 +407,6 @@ def test_only_complete_booking_starts_lookup(services, monkeypatch):
             "Запишите к Иванову 32 декабря",
             "Запишите к Иванову завтра в 29:70",
             "Не записывайте к Иванову на завтра",
-            "Да, записывайте",
         ):
             assert (await assistant.turn("s", text.encode()))["source"] == "generated"
             assert not assistant.tasks

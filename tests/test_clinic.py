@@ -48,10 +48,17 @@ def test_clinic_http_contract(monkeypatch):
         for _ in range(2):
             assert await clinic.create_appointment("s1", "smirnova", START) == RECORD
         assert requests[-1].content != requests[-2].content
+        key = json.loads(requests[-1].content)["idempotency_key"]
+        assert (
+            await clinic.create_appointment("s1", "smirnova", START, idempotency_key=key) == RECORD
+        )
+        assert requests[-1].content == requests[-2].content
+        with pytest.raises(ValueError):
+            await clinic.create_appointment("s1", "smirnova", START, idempotency_key=" ")
         moved = await clinic.reschedule("a1", START.replace(hour=15, minute=0))
         assert moved["start"] == "2026-12-05T15:00"
         assert await clinic.cancel("a1") == RECORD
-        assert len(requests) == 7
+        assert len(requests) == 8
 
     client = httpx.AsyncClient
     monkeypatch.setattr(

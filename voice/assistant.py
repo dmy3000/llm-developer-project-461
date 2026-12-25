@@ -35,34 +35,52 @@ class Session:
     def route(
         self, text: str, visible: Pending | None, doctors: list[dict], today: date
     ) -> tuple[str, str, Pending | Draft | None] | None:
-        choice = confirmation.decision(text, visible is not None)
+        choice = confirmation.decision(
+            text, visible is not None, visible.kind if visible else "book"
+        )
         intent = actions.detect(text)
         if self.pending and self.pending.phase != "ready":
-            if choice or intent == "book":
+            if choice or intent:
                 if self.pending.phase == "running":
                     return "action", confirmation.BUSY, None
                 if choice == "yes" and visible is self.pending:
-                    return "action", confirmation.CHECK, visible
+                    check = (
+                        confirmation.CHECK if visible.kind == "book" else confirmation.CHECK_CHANGE
+                    )
+                    return "action", check, visible
                 return "clarify", confirmation.UNKNOWN, None
             return None
 
-        active = self.draft is not None or self.pending is not None
-        if active and (actions.declines_booking(text) or intent in ("cancel", "reschedule")):
+        active = self.pending or self.draft
+        changing = active is not None and active.kind != "book"
+        decline = confirmation.KEEP if changing else confirmation.DECLINE
+        if active and (actions.declines_booking(text) or actions.declines_change(text)):
             self.pending = self.draft = self.search_id = None
-            return "action", confirmation.DECLINE, None
+            return "action", decline, None
         if choice == "no":
             self.search_id = self.draft = None
             if visible is not None and visible is self.pending:
                 self.pending = None
-                return "action", confirmation.DECLINE, None
+                return "action", decline, None
+            if changing and self.pending is None:
+                return "action", decline, None
             return "clarify", confirmation.EMPTY, None
 
-        if not active and intent != "book" and not choice:
+        if not active and not intent and not choice:
             return None
         if booking.informational(text):
             return None
 
         fields = slots.parse(text, doctors, today)
+        if intent in ("cancel", "reschedule") and choice != "yes":
+            # Повтор «да, отмените» после успеха не начинает отмену следующей записи.
+            if choice == "qualified" and not fields.mentioned:
+                return (
+                    "clarify",
+                    confirmation.ASK_CHANGE if self.pending else confirmation.EMPTY,
+                    None,
+                )
+            return self._change_draft(Draft(kind=intent), fields, doctors)
         # Изменение условий важнее начального «да» и правила про короткий ответ.
         # «Да, запишите к ...» уточняет предложение, «Хочу записаться» начинает новое.
         new_request = intent == "book" and choice not in ("yes", "qualified")
@@ -78,7 +96,24 @@ class Session:
                 return "clarify", confirmation.EMPTY, None
             if choice == "yes":
                 return "action", confirmation.CONFIRM, visible
-            return "clarify", confirmation.ASK, None
+            return "clarify", confirmation.ASK_CHANGE if changing else confirmation.ASK, None
+
+        if changing and not new_request:
+            if self.pending and correction:
+                if self.pending.kind == "cancel":
+                    self.pending = None
+                    return "clarify", confirmation.KEEP, None
+                draft = Draft(
+                    kind="reschedule",
+                    appointment_id=self.pending.appointment_id,
+                    day=self.pending.start.date(),
+                    at=self.pending.start.time(),
+                )
+            elif self.draft and (not self.search_id or correction):
+                draft = self.draft
+            else:
+                return None
+            return self._change_draft(draft, fields, doctors)
 
         if new_request:
             draft = Draft()
@@ -102,6 +137,19 @@ class Session:
             return "clarify", booking.announce(draft.inferred, question), None
         self.draft = draft
         return "action", booking.announce(draft.inferred, booking.ACK), draft
+
+    def _change_draft(
+        self, draft: Draft, fields: slots.Slots, doctors: list[dict]
+    ) -> tuple[str, str, Draft | None]:
+        self.pending = self.search_id = None
+        if fields.ambiguous_doctor:
+            self.draft = None
+            return "clarify", confirmation.KEEP, None
+        self.draft = draft.update(fields, None, None, doctors)
+        question = self.draft.question(doctors)
+        if question:
+            return "clarify", question, None
+        return "action", booking.FIND, self.draft
 
 
 @dataclass
@@ -169,28 +217,68 @@ class Assistant:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _find_offer(
+        self, session_id: str, turn_id: str, request: Draft
+    ) -> tuple[Pending | None, str]:
+        doctor_id = request.doctor_id
+        appointment_id = original_start = None
+        if request.kind != "book":
+            rows = await clinic.get_appointments(session_id)
+            if not rows:
+                return None, "Я не нашёл вашей записи на приём."
+            # Мок возвращает записи в порядке создания, а не по дате приёма.
+            row = rows[-1]
+            if row["patient"] != session_id or (
+                request.appointment_id and row["id"] != request.appointment_id
+            ):
+                return None, "Запись изменилась. Пожалуйста, повторите просьбу."
+            doctor_id, appointment_id, original_start = row["doctor_id"], row["id"], row["start"]
+            if request.doctor_id and request.doctor_id != doctor_id:
+                return None, "В последней записи другой врач. Уточните просьбу."
+        doctor = next(d for d in self.doctors if d["id"] == doctor_id)
+        if request.kind == "cancel":
+            start = datetime.fromisoformat(original_start)
+            if (
+                request.invalid_day
+                or request.invalid_time
+                or (request.day and request.day != start.date())
+                or (request.at and request.at != start.time())
+            ):
+                return None, "Время не совпадает с последней записью. Повторите просьбу."
+            question = "Отменить запись?"
+        else:
+            for offset in range(1 if request.day else 7):
+                if self.sessions[session_id].search_id != turn_id:
+                    return None, ""
+                day = request.day or (self.today + timedelta(days=offset))
+                free = await clinic.get_slots(doctor["id"], day)
+                at = slots.nearest(free, request.at if request.day else None)
+                if at is not None:
+                    start = datetime.combine(day, at)
+                    break
+            else:
+                return None, booking.NO_DAY if request.day else booking.NO_WEEK
+            question = "Перенести запись?" if request.kind == "reschedule" else "Записать вас?"
+
+        pending = Pending(
+            doctor["id"],
+            doctor["name"],
+            start,
+            turn_id,
+            kind=request.kind,
+            appointment_id=appointment_id,
+            original_start=original_start,
+        )
+        consent = "да, отмените" if request.kind == "cancel" else "да, записывайте"
+        return pending, f"{pending.label} {question} Скажите «{consent}» или «нет»."
+
     async def _offer(self, session_id: str, turn_id: str, request: Draft) -> None:
         start = time.perf_counter()
         session = self.sessions[session_id]
         pending = None
         error = None
         try:
-            doctor = next(d for d in self.doctors if d["id"] == request.doctor_id)
-            days = 1 if request.day else 7
-            for offset in range(days):
-                if session.search_id != turn_id:
-                    return
-                day = request.day or (self.today + timedelta(days=offset))
-                free = await clinic.get_slots(doctor["id"], day)
-                at = slots.nearest(free, request.at if request.day else None)
-                if at is not None:
-                    pending = Pending(
-                        doctor["id"], doctor["name"], datetime.combine(day, at), turn_id
-                    )
-                    text = f"{pending.label} Записать вас? Скажите «да, записывайте» или «нет»."
-                    break
-            else:
-                text = booking.NO_DAY if request.day else booking.NO_WEEK
+            pending, text = await self._find_offer(session_id, turn_id, request)
         except Exception:
             logger.exception("Ошибка проверки расписания для хода %s", turn_id)
             error = "schedule"
@@ -205,12 +293,12 @@ class Assistant:
             session.search_id = None
             session.pending = pending if audio and not error else None
             session.draft = None
-            if session.pending is None:
+            if session.pending is None and (request.kind == "book" or text == booking.NO_DAY):
                 # Только явная дата возобновляет поиск после пустой недели или сбоя.
                 session.draft = replace(request, day=None, require_day=True)
             self._publish(session, message, audio, "offer")
 
-    async def _book(
+    async def _execute(
         self, session_id: str, turn_id: str, pending: Pending, check_only: bool
     ) -> None:
         start = time.perf_counter()
@@ -310,7 +398,7 @@ class Assistant:
                 if isinstance(action, Pending):
                     check_only = action.phase == "uncertain"
                     action.phase = "running"
-                    work = self._book(session_id, turn_id, action, check_only)
+                    work = self._execute(session_id, turn_id, action, check_only)
                 elif isinstance(action, Draft):
                     session.search_id = turn_id
                     work = self._offer(session_id, turn_id, action)

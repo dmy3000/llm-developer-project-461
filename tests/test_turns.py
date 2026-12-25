@@ -410,13 +410,22 @@ def test_only_complete_booking_starts_lookup(services, monkeypatch):
             assert (await assistant.turn(text, text.encode()))["source"] == "clarify"
             assert not assistant.tasks
         llm.answer.assert_not_called()
+        records = AsyncMock(return_value=[])
+        monkeypatch.setattr(clinic, "get_appointments", records)
         for text in (
             "Отмените запись к Иванову завтра",
             "Перенесите мою запись к Иванову на завтра",
-            "Не записывайте к Иванову на завтра",
         ):
-            assert (await assistant.turn(text, text.encode()))["source"] == "generated"
-            assert not assistant.tasks
+            records.reset_mock()
+            reply = await assistant.turn(text, text.encode())
+            assert reply["source"] == "action" and reply["background_expected"]
+            await asyncio.gather(*assistant.tasks)
+            records.assert_awaited_once_with(text)
+            assert assistant.sessions[text].pending is None
+        llm.answer.assert_not_called()
+        text = "Не записывайте к Иванову на завтра"
+        assert (await assistant.turn(text, text.encode()))["source"] == "generated"
+        assert not assistant.tasks
         lookup.assert_not_called()
 
     asyncio.run(scenario())

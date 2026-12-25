@@ -3,10 +3,13 @@
 import re
 from dataclasses import dataclass, replace
 from datetime import date, time
+from typing import Literal
 
 from voice.slots import Slots
 
 ACK = "Сейчас проверю расписание."
+FIND = "Сейчас найду вашу запись."
+ASK_MOVE = "На какой день перенести приём?"
 ASK_DOCTOR = "Что вас беспокоит? Я подберу врача и время."
 ASK_DATE = "На какой день вас записать?"
 ASK_TIME = "Уточните, пожалуйста, время приёма."
@@ -61,6 +64,8 @@ def announce(specialty: str, prompt: str) -> str:
 def prompts(doctors: list[dict]) -> tuple[str, ...]:
     specialties = dict.fromkeys(["", *(d["specialty"] for d in doctors)])
     return (
+        FIND,
+        ASK_MOVE,
         ASK_DOCTOR,
         list_doctors(doctors),
         *(
@@ -82,6 +87,8 @@ class Draft:
     invalid_day: bool = False
     invalid_time: bool = False
     require_day: bool = False
+    kind: Literal["book", "cancel", "reschedule"] = "book"
+    appointment_id: str | None = None
 
     def update(
         self, fields: Slots, specialty: str | None, pain: bool | None, doctors: list[dict]
@@ -107,12 +114,16 @@ class Draft:
         )
 
     def question(self, doctors: list[dict]) -> str | None:
-        if not self.doctor_id:
+        if self.kind == "cancel":
+            return None
+        if self.kind == "book" and not self.doctor_id:
             return list_doctors(doctors) if self.asked_doctor else ASK_DOCTOR
         if self.invalid_day:
             return BAD_DATE
         if self.invalid_time:
             return ASK_TIME
+        if self.kind == "reschedule" and not self.day:
+            return ASK_MOVE
         if not self.day and (self.require_day or not self.pain):
             return ASK_DATE
         return None
